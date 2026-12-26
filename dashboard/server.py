@@ -712,7 +712,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if invalid:
                 self._send_error(invalid, 400)
                 return
-            if not _pipeline_service.start(updates["city"], updates["sector"], updates["max"]):
+            ws_id = principal.workspace_id
+            actor = principal.email
+            if not _pipeline_service.start(
+                updates["city"],
+                updates["sector"],
+                updates["max"],
+                upsert_fn=lambda items: _repository.upsert_items(
+                    UNIFIED_LEADS_FILE, items, workspace_id=ws_id, actor_email=actor
+                ),
+            ):
                 self._send_error("A pipeline run is already in progress", 409)
                 return
             self._send_json({"status": "started"})

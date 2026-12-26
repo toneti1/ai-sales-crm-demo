@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -112,7 +114,13 @@ class PipelineService:
             if not snap["running"]:
                 return
 
-    def start(self, city: str, sector: str, max_results: int) -> bool:
+    def start(
+        self,
+        city: str,
+        sector: str,
+        max_results: int,
+        upsert_fn: Optional[Callable[[List[Dict[str, Any]]], tuple[int, int]]] = None,
+    ) -> bool:
         """Launch the real scraper pipeline in a streaming background thread."""
         with self._cond:
             if self._state["running"]:
@@ -130,12 +138,18 @@ class PipelineService:
 
         threading.Thread(
             target=self._run_worker,
-            args=(city, sector, max_results),
+            args=(city, sector, max_results, upsert_fn),
             daemon=True,
         ).start()
         return True
 
-    def _run_worker(self, city: str, sector: str, max_results: int) -> None:
+    def _run_worker(
+        self,
+        city: str,
+        sector: str,
+        max_results: int,
+        upsert_fn: Optional[Callable[[List[Dict[str, Any]]], tuple[int, int]]] = None,
+    ) -> None:
         script = self.root_dir / "run_pipeline.py"
         if not script.exists():
             result = {
@@ -159,6 +173,13 @@ class PipelineService:
                 )
             return
 
+        tmp_output: Optional[Path] = None
+        if upsert_fn is not None:
+            fd, tmp_name = tempfile.mkstemp(prefix="tenant-pipeline-", suffix=".json")
+            os.close(fd)
+            tmp_output = Path(tmp_name)
+            tmp_output.unlink(missing_ok=True)
+
         cmd = [
             sys.executable,
             "-u",
@@ -171,6 +192,8 @@ class PipelineService:
             str(max_results),
             "--skip-build",
         ]
+        if tmp_output is not None:
+            cmd.extend(["--output", str(tmp_output)])
         clean_env = os.environ.copy()
         clean_env.pop("DASHBOARD_TOKEN", None)
         clean_env.pop("DASHBOARD_ALLOW_REMOTE", None)
@@ -206,13 +229,17 @@ class PipelineService:
             rc = proc.wait(timeout=30)
             stdout_text = "\n".join(captured_lines)
             added = total = 0
-            m_add = re.search(r"New leads added: (\d+)", stdout_text)
-            if m_add:
-                added = int(m_add.group(1))
-            m_tot = re.search(r"Total leads in database: (\d+)", stdout_text)
-            if m_tot:
-                total = int(m_tot.group(1))
             ok = rc == 0
+            if ok and upsert_fn is not None and tmp_output is not None and tmp_output.exists():
+                scraped_payload = json.loads(tmp_output.read_text(encoding="utf-8"))
+                added, total = upsert_fn(scraped_payload.get("leads", []))
+            else:
+                m_add = re.search(r"New leads added: (\d+)", stdout_text)
+                if m_add:
+                    added = int(m_add.group(1))
+                m_tot = re.search(r"Total leads in database: (\d+)", stdout_text)
+                if m_tot:
+                    total = int(m_tot.group(1))
             result = {
                 "ok": ok,
                 "added": added,
@@ -261,6 +288,9 @@ class PipelineService:
                         "stderr": err_msg,
                     },
                 )
+        finally:
+            if tmp_output is not None:
+                tmp_output.unlink(missing_ok=True)
 
     def start_demo_simulation(
         self,

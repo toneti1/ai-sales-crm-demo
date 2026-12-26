@@ -320,7 +320,7 @@ class AuthService:
                 invite_hash: Optional[str] = None
                 if total_users == 0:
                     role = "admin"
-                    workspace_id = "default"
+                    workspace_id = f"ws-{secrets.token_hex(8)}"
                 elif invite_code:
                     invite_hash = _sha256_hex(invite_code)
                     inv = conn.execute(

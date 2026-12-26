@@ -22,38 +22,35 @@ _tmp_dir = TemporaryDirectory()
 TEST_DB = Path(_tmp_dir.name) / "unified_leads.json"
 
 def _reset_test_db():
-    if (ROOT_DIR / "unified_leads.json").exists():
-        shutil.copy(ROOT_DIR / "unified_leads.json", TEST_DB)
-    else:
-        sample = {
-            "updatedAt": "2026-10-15T12:00:00Z",
-            "totalLeads": 1,
-            "leads": [
-                {
-                    "lead": {
-                        "placeId": "ChIJtest123",
-                        "companyName": "Test Corp",
-                        "phone": "+34900000000",
-                        "website": "https://example.com",
-                        "address": "Calle Test 1",
-                        "rating": 4.5,
-                        "reviewCount": 10,
-                        "status": "new",
-                        "priority": "high",
-                        "notes": "Initial note",
-                        "tags": ["test"],
-                        "auditScore": 75,
-                        "email": "test@example.com",
-                        "createdAt": "2026-10-15T10:00:00Z"
-                    },
-                    "coldEmail": {
-                        "subject": "Test Subject",
-                        "body": "Test Body"
-                    }
-                }
-            ]
-        }
-        TEST_DB.write_text(json.dumps(sample), encoding="utf-8")
+    sample = {
+        "updatedAt": "2026-10-15T12:00:00Z",
+        "totalLeads": 1,
+        "leads": [
+            {
+                "lead": {
+                    "placeId": "ChIJtest123",
+                    "companyName": "Test Corp",
+                    "phone": "+34900000000",
+                    "website": "https://example.com",
+                    "address": "Calle Test 1",
+                    "rating": 4.5,
+                    "reviewCount": 10,
+                    "status": "new",
+                    "priority": "high",
+                    "notes": "Initial note",
+                    "tags": ["test"],
+                    "auditScore": 75,
+                    "email": "test@example.com",
+                    "createdAt": "2026-10-15T10:00:00Z",
+                },
+                "coldEmail": {
+                    "subject": "Test Subject",
+                    "body": "Test Body",
+                },
+            }
+        ],
+    }
+    TEST_DB.write_text(json.dumps(sample), encoding="utf-8")
 
 _reset_test_db()
 os.environ["LEADS_DB"] = str(TEST_DB)
@@ -831,11 +828,14 @@ class AccountSecurityAndPrivacyTests(unittest.TestCase):
         st, body, hdrs = self._register("admin@acme.es", password="SuperSecret123!", name="Admin")
         self.assertEqual(st, 201)
         self.assertEqual(body["user"]["role"], "admin")
-        self.assertEqual(body["user"]["workspaceId"], "default")
+        self.assertTrue(body["user"]["workspaceId"].startswith("ws-"))
         self.assertTrue(body["csrfToken"])
 
         cookie = self._extract_cookie(hdrs)
         self.assertIsNotNone(cookie)
+        # New admin CRM starts completely empty (does not inherit legacy default leads)
+        _, admin_leads, _ = self._req("GET", "/api/leads", cookie=cookie)
+        self.assertEqual(admin_leads["totalLeads"], 0)
         raw_token = cookie.split("=", 1)[1]
         set_cookie_val = hdrs.get("Set-Cookie", "")
         self.assertIn("HttpOnly", set_cookie_val)
@@ -858,6 +858,23 @@ class AccountSecurityAndPrivacyTests(unittest.TestCase):
         _, admin_body, admin_hdrs = self._register("admin@acme.es")
         cookie = self._extract_cookie(admin_hdrs)
         csrf = admin_body["csrfToken"]
+        admin_ws = admin_body["user"]["workspaceId"]
+        server_mod._repository.upsert_items(
+            self.acct_db,
+            [
+                {
+                    "lead": {
+                        "placeId": "admin-lead-1",
+                        "companyName": "Alpha Clinic",
+                        "email": "contact@alphaclinic.es",
+                        "status": "new",
+                    },
+                    "coldEmail": {"subject": "Hola", "body": "Cuerpo"},
+                    "savedHtmlPath": "generated_landing_pages/alpha-demo.html",
+                }
+            ],
+            workspace_id=admin_ws,
+        )
 
         # Without CSRF header -> 403
         no_csrf_st, _, _ = self._req("POST", "/api/leads/admin-lead-1", {"status": "contacted"}, cookie=cookie)
@@ -874,12 +891,29 @@ class AccountSecurityAndPrivacyTests(unittest.TestCase):
         _, admin_body, admin_hdrs = self._register("admin@acme.es")
         admin_cookie = self._extract_cookie(admin_hdrs)
         admin_csrf = admin_body["csrfToken"]
+        admin_ws = admin_body["user"]["workspaceId"]
+        server_mod._repository.upsert_items(
+            self.acct_db,
+            [
+                {
+                    "lead": {
+                        "placeId": "admin-lead-1",
+                        "companyName": "Alpha Clinic",
+                        "email": "contact@alphaclinic.es",
+                        "status": "new",
+                    },
+                    "coldEmail": {"subject": "Hola", "body": "Cuerpo"},
+                    "savedHtmlPath": "generated_landing_pages/alpha-demo.html",
+                }
+            ],
+            workspace_id=admin_ws,
+        )
 
-        # Independent signup -> isolated workspace
+        # Independent signup -> isolated empty workspace
         st2, body2, hdrs2 = self._register("user2@other.es")
         self.assertEqual(st2, 201)
         self.assertEqual(body2["user"]["role"], "member")
-        self.assertNotEqual(body2["user"]["workspaceId"], "default")
+        self.assertNotEqual(body2["user"]["workspaceId"], admin_ws)
         cookie2 = self._extract_cookie(hdrs2)
         csrf2 = body2["csrfToken"]
 
@@ -891,16 +925,16 @@ class AccountSecurityAndPrivacyTests(unittest.TestCase):
         self.assertEqual(self._req("DELETE", "/api/leads/admin-lead-1", cookie=cookie2, csrf=csrf2)[0], 404)
         self.assertEqual(self._req("GET", "/pages/alpha-demo.html", cookie=cookie2)[0], 404)
 
-        # Non-admin cannot create invites for default workspace
+        # Non-admin cannot create invites
         inv_forbidden, _, _ = self._req("POST", "/api/auth/invites", {}, cookie=cookie2, csrf=csrf2)
         self.assertEqual(inv_forbidden, 403)
 
-        # Admin generates invite code -> user3 joins default workspace and sees team lead
+        # Admin generates invite code -> user3 joins admin's workspace and sees team lead
         inv_st, inv_body, _ = self._req("POST", "/api/auth/invites", {}, cookie=admin_cookie, csrf=admin_csrf)
         self.assertEqual(inv_st, 201)
         st3, body3, hdrs3 = self._register("user3@acme.es", invite_code=inv_body["inviteCode"])
         self.assertEqual(st3, 201)
-        self.assertEqual(body3["user"]["workspaceId"], "default")
+        self.assertEqual(body3["user"]["workspaceId"], admin_ws)
         cookie3 = self._extract_cookie(hdrs3)
         _, u3_leads, _ = self._req("GET", "/api/leads", cookie=cookie3)
         self.assertEqual(u3_leads["totalLeads"], 1)
@@ -927,6 +961,22 @@ class AccountSecurityAndPrivacyTests(unittest.TestCase):
         _, admin_body, admin_hdrs = self._register("admin@acme.es", password="AdminPassword9!")
         admin_cookie = self._extract_cookie(admin_hdrs)
         admin_csrf = admin_body["csrfToken"]
+        admin_ws = admin_body["user"]["workspaceId"]
+        server_mod._repository.upsert_items(
+            self.acct_db,
+            [
+                {
+                    "lead": {
+                        "placeId": "admin-lead-1",
+                        "companyName": "Alpha Clinic",
+                        "email": "contact@alphaclinic.es",
+                        "notes": "Private note",
+                        "status": "new",
+                    }
+                }
+            ],
+            workspace_id=admin_ws,
+        )
 
         # Art. 21 suppress lead email
         sup_st, sup_body, _ = self._req("POST", "/api/leads/admin-lead-1/suppress", {}, cookie=admin_cookie, csrf=admin_csrf)
@@ -956,9 +1006,9 @@ class AccountSecurityAndPrivacyTests(unittest.TestCase):
                     }
                 }
             ],
-            workspace_id="default",
+            workspace_id=admin_ws,
         )
-        reimp = server_mod._repository.get_one(self.acct_db, "admin-lead-reimport", workspace_id="default")
+        reimp = server_mod._repository.get_one(self.acct_db, "admin-lead-reimport", workspace_id=admin_ws)
         self.assertIsNone(reimp["lead"]["email"])
 
         # Art. 20 export
