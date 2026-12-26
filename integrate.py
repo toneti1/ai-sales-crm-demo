@@ -306,7 +306,11 @@ def process_leads_file(
             slug = f"{raw_slug}-{pid_suffix}" if pid_suffix else raw_slug
             html_file = save_html_dir / f"{slug}.html"
             html_file.write_text(package["generatedWebsiteHtml"], encoding="utf-8")
-            package["savedHtmlPath"] = str(html_file.relative_to(output_path.parent))
+            try:
+                rel_html = html_file.resolve().relative_to(ROOT_DIR.resolve())
+                package["savedHtmlPath"] = str(rel_html).replace("\\", "/")
+            except ValueError:
+                package["savedHtmlPath"] = f"{save_html_dir.name}/{html_file.name}"
 
         processed_leads.append(package)
         if place_id:

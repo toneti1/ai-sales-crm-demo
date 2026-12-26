@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -74,7 +75,13 @@ def build_lead_finder() -> None:
     _run([npm, "run", "build"], LEAD_FINDER_DIR, "Building lead-finder")
 
 
-def run_lead_finder(city: str, sector: str, max_results: int | None) -> None:
+def run_lead_finder(
+    city: str,
+    sector: str,
+    max_results: int | None,
+    raw_out: Path | None = None,
+    include_seen: bool = False,
+) -> None:
     """Run the lead-finder CLI for a given city and sector."""
     _ensure_chromium_env()
     cmd = [
@@ -87,18 +94,22 @@ def run_lead_finder(city: str, sector: str, max_results: int | None) -> None:
     ]
     if max_results is not None:
         cmd.extend(["--max", str(max_results)])
+    if include_seen:
+        cmd.append("--include-seen")
+    if raw_out is not None:
+        cmd.extend(["--out", str(raw_out)])
     _run(cmd, LEAD_FINDER_DIR, f"Scraping leads for '{sector}' in '{city}'")
 
 
-def run_integration(output_path: Path | None = None) -> dict:
+def run_integration(output_path: Path | None = None, raw_input_path: Path | None = None) -> dict:
     """Run integrate.py and return the result summary."""
     target = output_path or UNIFIED_LEADS_FILE
-    if output_path is not None:
+    if output_path is not None or raw_input_path is not None:
         if str(ROOT_DIR) not in sys.path:
             sys.path.insert(0, str(ROOT_DIR))
         from integrate import process_leads_file
 
-        input_file = LEAD_FINDER_DIR / "leads.json"
+        input_file = raw_input_path or (LEAD_FINDER_DIR / "leads.json")
         html_out_dir = ROOT_DIR / "generated_landing_pages"
         return process_leads_file(input_file, target, html_out_dir)
 
@@ -162,12 +173,24 @@ def main() -> int:
     parser.add_argument("--dashboard-port", type=int, default=8000, help="Port for the dashboard server.")
     args = parser.parse_args()
 
+    tmp_raw: Path | None = None
     try:
         if not args.skip_build:
             build_lead_finder()
+        if args.output is not None and not args.skip_scrape:
+            fd, raw_name = tempfile.mkstemp(prefix="raw-scrape-", suffix=".json")
+            os.close(fd)
+            tmp_raw = Path(raw_name)
+            tmp_raw.unlink(missing_ok=True)
         if not args.skip_scrape:
-            run_lead_finder(args.city, args.sector, args.max)
-        summary = run_integration(args.output)
+            run_lead_finder(
+                args.city,
+                args.sector,
+                args.max,
+                raw_out=tmp_raw,
+                include_seen=args.output is not None,
+            )
+        summary = run_integration(args.output, raw_input_path=tmp_raw)
         run_follow_ups(args.follow_up_delay, args.output)
 
         print("\n=== Pipeline complete ===")
@@ -184,6 +207,9 @@ def main() -> int:
     except Exception as exc:
         print(f"\nPipeline failed: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if tmp_raw is not None:
+            tmp_raw.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

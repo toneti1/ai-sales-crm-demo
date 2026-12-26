@@ -22,6 +22,31 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _sanitize_log_line(line: str) -> Optional[str]:
+    """Strip noisy debug output and local filesystem paths from user-facing logs."""
+    stripped = line.strip()
+    if not stripped:
+        return None
+    low = stripped.lower()
+    if "[debug]" in low:
+        return None
+    if "cli.js" in low and "node" in low:
+        return None
+    if stripped.startswith("Database:"):
+        return None
+    cleaned = re.sub(r"[A-Za-z]:\\[^\s'\"]+", "<local>", stripped)
+    return cleaned
+
+
+def _summarize_failure(lines: List[str]) -> str:
+    """Return a concise single-line failure message without dumping raw stdout."""
+    for raw in reversed(lines):
+        if any(tag in raw for tag in ("Pipeline failed:", "Fatal error:", "[error]")):
+            cleaned = re.sub(r"[A-Za-z]:\\[^\s'\"]+", "<local>", raw).strip()
+            return cleaned[:220]
+    return "Lead search failed. Check the activity log above for details."
+
+
 def _infer_stage(line: str, current_stage: str, current_progress: int) -> tuple[str, int]:
     low = line.lower()
     if "scraping leads" in low or "maps" in low:
@@ -217,11 +242,15 @@ class PipelineService:
                 line = raw_line.rstrip()
                 if line:
                     captured_lines.append(line)
+                    clean_line = _sanitize_log_line(line)
                     with self._cond:
                         next_stage, next_prog = _infer_stage(
                             line, self._state["stage"], self._state["progress"]
                         )
-                        self._emit_locked(stage=next_stage, progress=next_prog, log=line)
+                        if clean_line is not None:
+                            self._emit_locked(stage=next_stage, progress=next_prog, log=clean_line)
+                        elif next_stage != self._state["stage"] or next_prog != self._state["progress"]:
+                            self._emit_locked(stage=next_stage, progress=next_prog)
                 if time.monotonic() - started > PIPELINE_TIMEOUT_SECONDS:
                     proc.kill()
                     raise subprocess.TimeoutExpired(cmd, PIPELINE_TIMEOUT_SECONDS)
@@ -244,8 +273,8 @@ class PipelineService:
                 "ok": ok,
                 "added": added,
                 "total": total,
-                "stdout": stdout_text[-4000:],
-                "stderr": "" if ok else stdout_text[-2000:],
+                "stdout": "\n".join(self._state["logs"][-40:]),
+                "stderr": "" if ok else _summarize_failure(captured_lines),
             }
             with self._cond:
                 self._emit_locked(
