@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# Start-Mac.app — Lanzador grafico macOS sin Terminal.
+# Si esta dentro de la carpeta del proyecto, actualiza esa carpeta (conservando datos).
+# Si se abre desde otro sitio (ej. Descargas), instala/actualiza automaticamente en ~/CRM-Demo.
+
+set -u
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+
+APP_BUNDLE="$(cd "$(dirname "$0")/../.." && pwd)"
+PARENT_DIR="$(cd "$APP_BUNDLE/.." && pwd)"
+
+if [ -d "$PARENT_DIR/dashboard" ] || [ -f "$PARENT_DIR/integrate.py" ] || [ -f "$PARENT_DIR/unified_leads.json" ]; then
+  APP_DIR="$PARENT_DIR"
+else
+  APP_DIR="$HOME/CRM-Demo"
+  mkdir -p "$APP_DIR"
+fi
+
+cd "$APP_DIR"
+
+SYNC_URL="https://github.com/toneti1/ai-sales-crm-demo/archive/refs/heads/main.zip"
+LOG_FILE="$APP_DIR/sync.log"
+SERVER_PID_FILE="$APP_DIR/.server.pid"
+TUNNEL_PID_FILE="$APP_DIR/.tunnel.pid"
+SERVER_LOG="$APP_DIR/server.log"
+TUNNEL_LOG="$APP_DIR/tunnel.log"
+URL_FILE="$APP_DIR/url.txt"
+ENV_FILE="$APP_DIR/.env"
+CF_BIN="$APP_DIR/mac/cloudflared"
+
+notify() {
+  local title="$1"
+  local msg="$2"
+  osascript -e "display dialog $(printf '%s' "$msg" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))') with title $(printf '%s' "$title" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))') buttons {\"OK\"} default button \"OK\"" >/dev/null 2>&1 || true
+}
+
+toast() {
+  local msg="$1"
+  osascript -e "display notification $(printf '%s' "$msg" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))') with title \"CRM demo\"" >/dev/null 2>&1 || true
+}
+
+# 0. Verificar python3
+if ! command -v python3 >/dev/null 2>&1; then
+  osascript -e 'display dialog "No se encontro python3 en este Mac. Instala Python 3 desde python.org o ejecuta xcode-select --install." with title "CRM demo" buttons {"OK"} default button "OK"' >/dev/null 2>&1 || true
+  exit 1
+fi
+
+toast "Actualizando y arrancando CRM..."
+
+# 1. Auto-sync desde GitHub (solo codigo; jamas toca unified_leads.json, .env, node_modules)
+sync_from_github() {
+  local tmp_dir tmp_zip src_root ver
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/crm-demo-sync.XXXXXX")"
+  tmp_zip="$tmp_dir/repo.zip"
+  if curl -fsSL --max-time 45 "$SYNC_URL" -o "$tmp_zip" && unzip -q "$tmp_zip" -d "$tmp_dir/extracted"; then
+    src_root="$(find "$tmp_dir/extracted" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    if [ -n "$src_root" ] && [ -d "$src_root" ]; then
+      for f in "dashboard/server.py" "dashboard/index.html" "integrate.py" "run_pipeline.py" "mac/sync.sh"; do
+        if [ -f "$src_root/$f" ]; then
+          mkdir -p "$APP_DIR/$(dirname "$f")"
+          cp -f "$src_root/$f" "$APP_DIR/$f"
+        fi
+      done
+      for d in "frontend/dist" "generator/sales_assistant_generator" "lead-finder/dist"; do
+        if [ -d "$src_root/$d" ]; then
+          rm -rf "$APP_DIR/$d"
+          mkdir -p "$APP_DIR/$(dirname "$d")"
+          cp -R "$src_root/$d" "$APP_DIR/$d"
+        fi
+      done
+      ver="?"
+      if [ -f "$src_root/VERSION.txt" ]; then
+        ver="$(head -n 1 "$src_root/VERSION.txt" | tr -d '\r\n')"
+        cp -f "$src_root/VERSION.txt" "$APP_DIR/VERSION.txt"
+      fi
+      printf "%s  OK  version %s\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$ver" >> "$LOG_FILE" 2>/dev/null || true
+    fi
+  else
+    printf "%s  FAIL  sync fallido (se usa copia local)\n" "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG_FILE" 2>/dev/null || true
+  fi
+  rm -rf "$tmp_dir"
+}
+
+sync_from_github
+
+if [ ! -f "$APP_DIR/dashboard/server.py" ]; then
+  notify "CRM demo" "No se pudo descargar el codigo desde GitHub (revisa tu conexion a internet) y no hay copia local en $APP_DIR."
+  exit 1
+fi
+
+# 2. Leer o generar DASHBOARD_TOKEN en .env
+DASHBOARD_TOKEN=""
+if [ -f "$ENV_FILE" ]; then
+  DASHBOARD_TOKEN="$(grep -E '^[[:space:]]*DASHBOARD_TOKEN=' "$ENV_FILE" | head -n 1 | sed -E 's/^[[:space:]]*DASHBOARD_TOKEN=//; s/^["'\'']//; s/["'\'']$//' | tr -d '\r')"
+fi
+if [ -z "$DASHBOARD_TOKEN" ]; then
+  DASHBOARD_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+  printf "\nDASHBOARD_TOKEN=%s\n" "$DASHBOARD_TOKEN" >> "$ENV_FILE"
+fi
+export DASHBOARD_TOKEN
+export DASHBOARD_ALLOW_REMOTE="1"
+
+# 3. Parar instancias previas
+for pf in "$SERVER_PID_FILE" "$TUNNEL_PID_FILE"; do
+  if [ -f "$pf" ]; then
+    OLD_PID="$(cat "$pf" 2>/dev/null || true)"
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+      kill "$OLD_PID" 2>/dev/null || true
+    fi
+    rm -f "$pf"
+  fi
+done
+if command -v lsof >/dev/null 2>&1; then
+  PORT_PIDS="$(lsof -ti :8000 2>/dev/null || true)"
+  if [ -n "$PORT_PIDS" ]; then
+    kill $PORT_PIDS 2>/dev/null || true
+  fi
+fi
+sleep 1
+rm -f "$TUNNEL_LOG" "$SERVER_LOG" "$URL_FILE"
+
+# 4. Detectar Chrome/Chromium para el scraper
+if [ -z "${PUPPETEER_EXECUTABLE_PATH:-}" ]; then
+  for candidate in \
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+    "/Applications/Chromium.app/Contents/MacOS/Chromium" \
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" \
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+  do
+    if [ -x "$candidate" ]; then
+      export PUPPETEER_EXECUTABLE_PATH="$candidate"
+      break
+    fi
+  done
+fi
+
+# 5. Localizar o descargar cloudflared para macOS (arm64 / amd64)
+CF_CMD=""
+if [ -x "$CF_BIN" ]; then
+  CF_CMD="$CF_BIN"
+elif command -v cloudflared >/dev/null 2>&1; then
+  CF_CMD="$(command -v cloudflared)"
+else
+  mkdir -p "$APP_DIR/mac"
+  ARCH="$(uname -m)"
+  if [ "$ARCH" = "arm64" ]; then
+    CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz"
+  else
+    CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz"
+  fi
+  TMP_CF="$(mktemp -d "${TMPDIR:-/tmp}/cf-dl.XXXXXX")"
+  if curl -fsSL "$CF_URL" -o "$TMP_CF/cf.tgz" && tar -xzf "$TMP_CF/cf.tgz" -C "$TMP_CF" && [ -f "$TMP_CF/cloudflared" ]; then
+    mv "$TMP_CF/cloudflared" "$CF_BIN"
+    chmod +x "$CF_BIN"
+    xattr -dr com.apple.quarantine "$CF_BIN" 2>/dev/null || true
+    CF_CMD="$CF_BIN"
+  fi
+  rm -rf "$TMP_CF"
+fi
+
+# 6. Arrancar server local
+nohup python3 "$APP_DIR/dashboard/server.py" > "$SERVER_LOG" 2>&1 &
+SERVER_PID=$!
+echo "$SERVER_PID" > "$SERVER_PID_FILE"
+sleep 2
+
+if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+  notify "CRM demo" "El servidor local no pudo arrancar. Revisa $SERVER_LOG."
+  exit 1
+fi
+
+# 7. Arrancar tunnel cloudflared
+if [ -z "$CF_CMD" ]; then
+  LOCAL_URL="http://127.0.0.1:8000/?token=$DASHBOARD_TOKEN"
+  open "$LOCAL_URL" 2>/dev/null || true
+  notify "CRM demo" "Dashboard local abierto en $LOCAL_URL (no se pudo descargar cloudflared)."
+  exit 0
+fi
+
+nohup "$CF_CMD" tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8000 > "$TUNNEL_LOG" 2>&1 &
+TUNNEL_PID=$!
+echo "$TUNNEL_PID" > "$TUNNEL_PID_FILE"
+
+URL=""
+for _ in $(seq 1 30); do
+  sleep 2
+  if [ -f "$TUNNEL_LOG" ]; then
+    URL="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" | head -n 1 || true)"
+    if [ -n "$URL" ]; then
+      break
+    fi
+  fi
+  if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+    break
+  fi
+done
+
+if [ -n "$URL" ]; then
+  SHARE_URL="$URL/?token=$DASHBOARD_TOKEN"
+  printf "%s\n" "$SHARE_URL" > "$URL_FILE"
+  printf "%s" "$SHARE_URL" | pbcopy 2>/dev/null || true
+  open "$SHARE_URL" 2>/dev/null || true
+  notify "CRM demo" "Listo. URL publica copiada al portapapeles (y guardada en url.txt):
+
+$SHARE_URL
+
+Si no abre a la primera, espera 30 segundos y recarga.
+Para apagar: doble clic en Stop-Mac.app."
+else
+  LOCAL_URL="http://127.0.0.1:8000/?token=$DASHBOARD_TOKEN"
+  open "$LOCAL_URL" 2>/dev/null || true
+  notify "CRM demo" "No se pudo crear el tunnel publico (revisa conexion o VPN). Dashboard local abierto en:
+
+$LOCAL_URL"
+fi
