@@ -1,4 +1,10 @@
 __pycache__/
 *.pyc
 .env
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+url.txt
+.server.pid
+.tunnel.pid
 *.log

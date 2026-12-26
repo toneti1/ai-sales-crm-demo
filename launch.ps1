@@ -5,11 +5,9 @@ $ErrorActionPreference = 'Continue'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $dir
 
-$tokenBytes = New-Object byte[] 24
-[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($tokenBytes)
-$token = [Convert]::ToBase64String($tokenBytes).Replace('+','-').Replace('/','_').TrimEnd('=')
-$env:DASHBOARD_TOKEN = $token
+$env:DASHBOARD_REQUIRE_AUTH = '1'
 $env:DASHBOARD_ALLOW_REMOTE = '1'
+Remove-Item Env:DASHBOARD_TOKEN -ErrorAction SilentlyContinue
 
 # 1. Parar instancias previas (evita doble bind en el puerto 8000).
 Get-Process cloudflared -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -53,7 +51,7 @@ while (-not $url -and (Get-Date) -lt $deadline) {
 Add-Type -AssemblyName System.Windows.Forms
 
 if ($url) {
-    $share = "$url/?token=$token"
+    $share = $url
     Set-Content -Path 'url.txt' -Value $share -Encoding UTF8
     Set-Clipboard $share
     $dnsDeadline = (Get-Date).AddSeconds(30)

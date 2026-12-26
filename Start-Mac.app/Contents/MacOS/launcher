@@ -55,7 +55,7 @@ sync_from_github() {
   if curl -fsSL --max-time 45 "$SYNC_URL" -o "$tmp_zip" && unzip -q "$tmp_zip" -d "$tmp_dir/extracted"; then
     src_root="$(find "$tmp_dir/extracted" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
     if [ -n "$src_root" ] && [ -d "$src_root" ]; then
-      for f in "dashboard/__init__.py" "dashboard/server.py" "dashboard/repository.py" "dashboard/validation.py" "dashboard/pipeline_service.py" "dashboard/index.html" "integrate.py" "run_pipeline.py" "mac/sync.sh"; do
+      for f in "dashboard/__init__.py" "dashboard/auth.py" "dashboard/server.py" "dashboard/repository.py" "dashboard/validation.py" "dashboard/pipeline_service.py" "dashboard/index.html" "integrate.py" "run_pipeline.py" "mac/sync.sh"; do
         if [ -f "$src_root/$f" ]; then
           mkdir -p "$APP_DIR/$(dirname "$f")"
           cp -f "$src_root/$f" "$APP_DIR/$f"
@@ -88,16 +88,9 @@ if [ ! -f "$APP_DIR/dashboard/server.py" ]; then
   exit 1
 fi
 
-# 2. Leer o generar DASHBOARD_TOKEN en .env
-DASHBOARD_TOKEN=""
-if [ -f "$ENV_FILE" ]; then
-  DASHBOARD_TOKEN="$(grep -E '^[[:space:]]*DASHBOARD_TOKEN=' "$ENV_FILE" | head -n 1 | sed -E 's/^[[:space:]]*DASHBOARD_TOKEN=//; s/^["'\'']//; s/["'\'']$//' | tr -d '\r')"
-fi
-if [ -z "$DASHBOARD_TOKEN" ]; then
-  DASHBOARD_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
-  printf "\nDASHBOARD_TOKEN=%s\n" "$DASHBOARD_TOKEN" >> "$ENV_FILE"
-fi
-export DASHBOARD_TOKEN
+# 2. Activar cuentas SQLite obligatorias (sin tokens en URL)
+unset DASHBOARD_TOKEN
+export DASHBOARD_REQUIRE_AUTH="1"
 export DASHBOARD_ALLOW_REMOTE="1"
 
 # 3. Parar instancias previas
@@ -171,7 +164,7 @@ fi
 
 # 7. Arrancar tunnel cloudflared
 if [ -z "$CF_CMD" ]; then
-  LOCAL_URL="http://127.0.0.1:8000/?token=$DASHBOARD_TOKEN"
+  LOCAL_URL="http://127.0.0.1:8000"
   open "$LOCAL_URL" 2>/dev/null || true
   notify "CRM demo" "Dashboard local abierto en $LOCAL_URL (no se pudo descargar cloudflared)."
   exit 0
@@ -196,7 +189,7 @@ for _ in $(seq 1 30); do
 done
 
 if [ -n "$URL" ]; then
-  SHARE_URL="$URL/?token=$DASHBOARD_TOKEN"
+  SHARE_URL="$URL"
   printf "%s\n" "$SHARE_URL" > "$URL_FILE"
   printf "%s" "$SHARE_URL" | pbcopy 2>/dev/null || true
   open "$SHARE_URL" 2>/dev/null || true
@@ -207,7 +200,7 @@ $SHARE_URL
 Si no abre a la primera, espera 30 segundos y recarga.
 Para apagar: doble clic en Stop-Mac.app."
 else
-  LOCAL_URL="http://127.0.0.1:8000/?token=$DASHBOARD_TOKEN"
+  LOCAL_URL="http://127.0.0.1:8000"
   open "$LOCAL_URL" 2>/dev/null || true
   notify "CRM demo" "No se pudo crear el tunnel publico (revisa conexion o VPN). Dashboard local abierto en:
 

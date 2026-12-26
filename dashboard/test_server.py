@@ -655,5 +655,329 @@ class ArchitectureAndFeatureTests(unittest.TestCase):
             server_mod.GENERATED_PAGES_DIR = prev_pages_dir
 
 
+class AccountSecurityAndPrivacyTests(unittest.TestCase):
+    """TDD suite for SQLite accounts, RBAC, multi-tenancy, CSRF, rate-limits, and GDPR."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.acct_dir = TemporaryDirectory()
+        cls.acct_db = Path(cls.acct_dir.name) / "acct_leads.json"
+        cls.pages_dir = Path(cls.acct_dir.name) / "pages"
+        cls.pages_dir.mkdir(parents=True, exist_ok=True)
+        cls.server_port = get_free_port()
+        cls.server = HTTPServer(("127.0.0.1", cls.server_port), DashboardHandler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base_url = f"http://127.0.0.1:{cls.server_port}"
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                with urlopen(cls.base_url, timeout=1):
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+        cls.acct_dir.cleanup()
+
+    def setUp(self) -> None:
+        import dashboard.repository as repo_mod
+
+        self._prev_db = server_mod.UNIFIED_LEADS_FILE
+        self._prev_pages = server_mod.GENERATED_PAGES_DIR
+        self._prev_token = server_mod.DASHBOARD_TOKEN
+        self._prev_req_auth = getattr(server_mod, "REQUIRE_USER_AUTH", False)
+        server_mod.UNIFIED_LEADS_FILE = self.acct_db
+        server_mod.GENERATED_PAGES_DIR = self.pages_dir
+        server_mod.DASHBOARD_TOKEN = ""
+        server_mod.REQUIRE_USER_AUTH = True
+        server_mod._auth_failures.clear()
+        if hasattr(server_mod, "_auth_attempts"):
+            server_mod._auth_attempts.clear()
+
+        # Reset isolated JSON & SQLite files for every test
+        for p in (
+            self.acct_db,
+            self.acct_db.with_suffix(".sqlite3"),
+            self.acct_db.with_suffix(".sqlite3-wal"),
+            self.acct_db.with_suffix(".sqlite3-shm"),
+        ):
+            p.unlink(missing_ok=True)
+
+        sample_page = self.pages_dir / "alpha-demo.html"
+        sample_page.write_text("<!doctype html><html><body>Alpha Page</body></html>", encoding="utf-8")
+        sample = {
+            "schemaVersion": 1,
+            "totalLeads": 1,
+            "leads": [
+                {
+                    "lead": {
+                        "placeId": "admin-lead-1",
+                        "companyName": "Alpha Clinic",
+                        "industry": "dentist",
+                        "location": "Málaga",
+                        "email": "contact@alphaclinic.es",
+                        "status": "new",
+                        "priority": "high",
+                        "notes": "Private admin note",
+                        "tags": ["b2b"],
+                        "websiteScore": 45,
+                        "createdAt": "2026-12-01T10:00:00Z",
+                    },
+                    "audit": {"observed_pain_points": ["Sin reserva"]},
+                    "coldEmail": {"subject": "Hola Alpha", "body": "Propuesta Alpha"},
+                    "savedHtmlPath": "generated_landing_pages/alpha-demo.html",
+                }
+            ],
+        }
+        self.acct_db.write_text(json.dumps(sample), encoding="utf-8")
+        self.assertIsNotNone(repo_mod)
+
+    def tearDown(self) -> None:
+        server_mod.UNIFIED_LEADS_FILE = self._prev_db
+        server_mod.GENERATED_PAGES_DIR = self._prev_pages
+        server_mod.DASHBOARD_TOKEN = self._prev_token
+        server_mod.REQUIRE_USER_AUTH = self._prev_req_auth
+        server_mod._auth_failures.clear()
+        if hasattr(server_mod, "_auth_attempts"):
+            server_mod._auth_attempts.clear()
+
+    def _req(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        cookie: str | None = None,
+        csrf: str | None = None,
+    ) -> tuple[int, dict, dict[str, str]]:
+        headers: dict[str, str] = {}
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if cookie:
+            headers["Cookie"] = cookie
+        if csrf:
+            headers["X-CSRF-Token"] = csrf
+        req = Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
+        try:
+            with urlopen(req, timeout=10) as resp:
+                raw = resp.read().decode("utf-8")
+                return resp.status, (json.loads(raw) if raw.startswith("{") else {"raw": raw}), dict(resp.headers)
+        except HTTPError as exc:
+            raw = exc.read().decode("utf-8")
+            return exc.code, (json.loads(raw) if raw.startswith("{") else {"raw": raw}), dict(exc.headers)
+
+    @staticmethod
+    def _extract_cookie(headers: dict[str, str], name: str = "crm_session") -> str | None:
+        for k, v in headers.items():
+            if k.lower() == "set-cookie" and f"{name}=" in v:
+                return v.split(";", 1)[0]
+        return None
+
+    def _register(
+        self,
+        email: str,
+        password: str = "StrongPass2026!",
+        name: str = "Test User",
+        invite_code: str | None = None,
+        age_confirmed: bool = True,
+        privacy_accepted: bool = True,
+    ) -> tuple[int, dict, dict[str, str]]:
+        body: dict = {
+            "email": email,
+            "name": name,
+            "password": password,
+            "ageConfirmed": age_confirmed,
+            "privacyAccepted": privacy_accepted,
+        }
+        if invite_code is not None:
+            body["inviteCode"] = invite_code
+        return self._req("POST", "/api/auth/register", body)
+
+    def test_unauthenticated_enforcement_and_security_headers(self):
+        st, _, hdrs = self._req("GET", "/")
+        self.assertEqual(st, 200)
+        self.assertIn("default-src 'self'", hdrs.get("Content-Security-Policy", ""))
+        self.assertIn("camera=()", hdrs.get("Permissions-Policy", ""))
+
+        me_st, me_body, me_hdrs = self._req("GET", "/api/auth/me")
+        self.assertEqual(me_st, 200)
+        self.assertFalse(me_body["authenticated"])
+        self.assertTrue(me_body["authRequired"])
+        self.assertEqual(me_hdrs.get("Cache-Control"), "no-store")
+
+        leads_st, _, _ = self._req("GET", "/api/leads")
+        self.assertEqual(leads_st, 401)
+        demo_st, _, _ = self._req("POST", "/api/pipeline/demo", {"city": "Málaga", "sector": "dentistas"})
+        self.assertEqual(demo_st, 401)
+        page_st, _, _ = self._req("GET", "/pages/alpha-demo.html")
+        self.assertEqual(page_st, 401)
+
+    def test_registration_enforces_password_and_legal_consents(self):
+        self.assertEqual(self._register("bad@example.com", password="123")[0], 400)
+        self.assertEqual(self._register("not-an-email")[0], 400)
+        self.assertEqual(self._register("kid@example.com", age_confirmed=False)[0], 400)
+        self.assertEqual(self._register("noconsent@example.com", privacy_accepted=False)[0], 400)
+
+    def test_first_user_is_admin_with_salted_scrypt_and_hashed_session(self):
+        import hashlib
+        import sqlite3
+
+        st, body, hdrs = self._register("admin@acme.es", password="SuperSecret123!", name="Admin")
+        self.assertEqual(st, 201)
+        self.assertEqual(body["user"]["role"], "admin")
+        self.assertEqual(body["user"]["workspaceId"], "default")
+        self.assertTrue(body["csrfToken"])
+
+        cookie = self._extract_cookie(hdrs)
+        self.assertIsNotNone(cookie)
+        raw_token = cookie.split("=", 1)[1]
+        set_cookie_val = hdrs.get("Set-Cookie", "")
+        self.assertIn("HttpOnly", set_cookie_val)
+        self.assertIn("SameSite=Strict", set_cookie_val)
+
+        # Verify DB stores only salted hash + SHA-256 of session token
+        conn = sqlite3.connect(str(self.acct_db.with_suffix(".sqlite3")))
+        try:
+            pw_hash = conn.execute("SELECT password_hash FROM users WHERE email = ?", ("admin@acme.es",)).fetchone()[0]
+            self.assertTrue(pw_hash.startswith(("$scrypt$", "$argon2id$", "$2b$")))
+            self.assertNotIn("SuperSecret123!", pw_hash)
+
+            tok_hash = conn.execute("SELECT token_sha256 FROM sessions").fetchone()[0]
+            self.assertNotEqual(tok_hash, raw_token)
+            self.assertEqual(tok_hash, hashlib.sha256(raw_token.encode("utf-8")).hexdigest())
+        finally:
+            conn.close()
+
+    def test_csrf_required_on_session_mutations_and_actor_logged(self):
+        _, admin_body, admin_hdrs = self._register("admin@acme.es")
+        cookie = self._extract_cookie(admin_hdrs)
+        csrf = admin_body["csrfToken"]
+
+        # Without CSRF header -> 403
+        no_csrf_st, _, _ = self._req("POST", "/api/leads/admin-lead-1", {"status": "contacted"}, cookie=cookie)
+        self.assertEqual(no_csrf_st, 403)
+
+        # With valid CSRF header -> 200 and actor recorded in timeline
+        ok_st, _, _ = self._req("POST", "/api/leads/admin-lead-1", {"status": "contacted"}, cookie=cookie, csrf=csrf)
+        self.assertEqual(ok_st, 200)
+        ev_st, ev_body, _ = self._req("GET", "/api/leads/admin-lead-1/events", cookie=cookie)
+        self.assertEqual(ev_st, 200)
+        self.assertTrue(any(e.get("actorEmail") == "admin@acme.es" for e in ev_body["events"]))
+
+    def test_multi_tenant_bola_isolation_and_team_invites(self):
+        _, admin_body, admin_hdrs = self._register("admin@acme.es")
+        admin_cookie = self._extract_cookie(admin_hdrs)
+        admin_csrf = admin_body["csrfToken"]
+
+        # Independent signup -> isolated workspace
+        st2, body2, hdrs2 = self._register("user2@other.es")
+        self.assertEqual(st2, 201)
+        self.assertEqual(body2["user"]["role"], "member")
+        self.assertNotEqual(body2["user"]["workspaceId"], "default")
+        cookie2 = self._extract_cookie(hdrs2)
+        csrf2 = body2["csrfToken"]
+
+        # user2 cannot list, read, edit, delete, or view page of admin's lead
+        _, u2_leads, _ = self._req("GET", "/api/leads", cookie=cookie2)
+        self.assertEqual(u2_leads["totalLeads"], 0)
+        self.assertEqual(self._req("GET", "/api/leads/admin-lead-1/email", cookie=cookie2)[0], 404)
+        self.assertEqual(self._req("POST", "/api/leads/admin-lead-1", {"status": "won"}, cookie=cookie2, csrf=csrf2)[0], 404)
+        self.assertEqual(self._req("DELETE", "/api/leads/admin-lead-1", cookie=cookie2, csrf=csrf2)[0], 404)
+        self.assertEqual(self._req("GET", "/pages/alpha-demo.html", cookie=cookie2)[0], 404)
+
+        # Non-admin cannot create invites for default workspace
+        inv_forbidden, _, _ = self._req("POST", "/api/auth/invites", {}, cookie=cookie2, csrf=csrf2)
+        self.assertEqual(inv_forbidden, 403)
+
+        # Admin generates invite code -> user3 joins default workspace and sees team lead
+        inv_st, inv_body, _ = self._req("POST", "/api/auth/invites", {}, cookie=admin_cookie, csrf=admin_csrf)
+        self.assertEqual(inv_st, 201)
+        st3, body3, hdrs3 = self._register("user3@acme.es", invite_code=inv_body["inviteCode"])
+        self.assertEqual(st3, 201)
+        self.assertEqual(body3["user"]["workspaceId"], "default")
+        cookie3 = self._extract_cookie(hdrs3)
+        _, u3_leads, _ = self._req("GET", "/api/leads", cookie=cookie3)
+        self.assertEqual(u3_leads["totalLeads"], 1)
+
+    def test_login_generic_errors_and_rate_limit(self):
+        self._register("admin@acme.es", password="CorrectPassword9!")
+
+        st_email, body_email, _ = self._req("POST", "/api/auth/login", {"email": "nobody@acme.es", "password": "WrongPassword9!"})
+        st_pw, body_pw, _ = self._req("POST", "/api/auth/login", {"email": "admin@acme.es", "password": "WrongPassword9!"})
+        self.assertEqual(st_email, 401)
+        self.assertEqual(st_pw, 401)
+        self.assertEqual(body_email["error"], body_pw["error"])
+
+        # Burn remaining budget and expect 429
+        for _ in range(4):
+            self._req("POST", "/api/auth/login", {"email": "admin@acme.es", "password": "WrongPassword9!"})
+        st_rl, _, _ = self._req("POST", "/api/auth/login", {"email": "admin@acme.es", "password": "CorrectPassword9!"})
+        self.assertEqual(st_rl, 429)
+
+    def test_gdpr_suppress_export_and_account_erasure(self):
+        import hashlib
+        import sqlite3
+
+        _, admin_body, admin_hdrs = self._register("admin@acme.es", password="AdminPassword9!")
+        admin_cookie = self._extract_cookie(admin_hdrs)
+        admin_csrf = admin_body["csrfToken"]
+
+        # Art. 21 suppress lead email
+        sup_st, sup_body, _ = self._req("POST", "/api/leads/admin-lead-1/suppress", {}, cookie=admin_cookie, csrf=admin_csrf)
+        self.assertEqual(sup_st, 200)
+        self.assertIsNone(sup_body["lead"]["email"])
+        self.assertEqual(sup_body["lead"]["status"], "declined")
+        self.assertEqual(sup_body["lead"]["notes"], "")
+
+        conn = sqlite3.connect(str(self.acct_db.with_suffix(".sqlite3")))
+        try:
+            expected_sha = hashlib.sha256(b"contact@alphaclinic.es").hexdigest()
+            row = conn.execute("SELECT email_sha256 FROM suppressed_emails").fetchone()
+            self.assertEqual(row[0], expected_sha)
+        finally:
+            conn.close()
+
+        # Re-upsert with suppressed email strips the email
+        server_mod._repository.upsert_items(
+            self.acct_db,
+            [
+                {
+                    "lead": {
+                        "placeId": "admin-lead-reimport",
+                        "companyName": "Alpha Clinic New",
+                        "email": "contact@alphaclinic.es",
+                        "status": "new",
+                    }
+                }
+            ],
+            workspace_id="default",
+        )
+        reimp = server_mod._repository.get_one(self.acct_db, "admin-lead-reimport", workspace_id="default")
+        self.assertIsNone(reimp["lead"]["email"])
+
+        # Art. 20 export
+        exp_st, exp_body, _ = self._req("GET", "/api/auth/export", cookie=admin_cookie)
+        self.assertEqual(exp_st, 200)
+        self.assertNotIn("password_hash", json.dumps(exp_body))
+        self.assertEqual(exp_body["user"]["email"], "admin@acme.es")
+        self.assertIn("leads", exp_body)
+        self.assertIn("events", exp_body)
+
+        # Art. 17 erase isolated second user
+        _, u2_body, u2_hdrs = self._register("u2@other.es", password="UserTwoPass9!")
+        u2_cookie = self._extract_cookie(u2_hdrs)
+        u2_csrf = u2_body["csrfToken"]
+        del_st, _, _ = self._req("DELETE", "/api/auth/account", {"password": "UserTwoPass9!"}, cookie=u2_cookie, csrf=u2_csrf)
+        self.assertEqual(del_st, 200)
+        _, after_me, _ = self._req("GET", "/api/auth/me", cookie=u2_cookie)
+        self.assertFalse(after_me["authenticated"])
+
+
 if __name__ == "__main__":
     unittest.main()

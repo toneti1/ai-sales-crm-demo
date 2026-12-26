@@ -38,6 +38,7 @@ fi
 # seen.json, .env, node_modules/, ni mac/cloudflared.
 for f in \
   "dashboard/__init__.py" \
+  "dashboard/auth.py" \
   "dashboard/server.py" \
   "dashboard/repository.py" \
   "dashboard/validation.py" \

@@ -356,6 +356,12 @@ def build_cold_email(
     sign_off = _sender_sign_off(resolved_lang)
 
     if resolved_lang == "es":
+        opt_out_footer = (
+            "---\n"
+            "Aviso de privacidad (RGPD / LSSI-CE): Contacto comercial B2B obtenido de información "
+            "pública de empresa. Si no deseas recibir más mensajes, responde con \"BAJA\" y "
+            "eliminaremos tu dirección de inmediato."
+        )
         subject = f"Idea rápida para la web de {lead.company_name}"
         body = (
             f"Hola equipo de {lead.company_name},\n\n"
@@ -366,11 +372,17 @@ def build_cold_email(
             f"He preparado una propuesta visual de cómo podría verse una página orientada a "
             f"convertir mejor esas visitas desde móvil y escritorio.\n\n"
             f"Si os parece útil, os envío la auditoría de 1 página y la demo interactiva sin compromiso.\n\n"
-            f"{sign_off}"
+            f"{sign_off}\n\n"
+            f"{opt_out_footer}"
         )
         return {"subject": subject, "body": body}
 
     en_loc = f" in {lead.location}" if lead.location else ""
+    opt_out_footer_en = (
+        "---\n"
+        "Privacy notice (GDPR / CAN-SPAM): This B2B outreach uses publicly listed business "
+        "contact info. Reply \"STOP\" or \"opt out\" anytime and we will remove your address immediately."
+    )
     subject = f"Quick idea for {lead.company_name}'s website"
     body = (
         f"Hi {lead.company_name} team,\n\n"
@@ -382,7 +394,8 @@ def build_cold_email(
         f"The idea is to remove that friction so more visitors actually reach out, "
         f"instead of leaving to compare elsewhere.\n\n"
         f"If you're interested, I can send over the 1-page audit with the full breakdown.\n\n"
-        f"{sign_off}"
+        f"{sign_off}\n\n"
+        f"{opt_out_footer_en}"
     )
 
     return {"subject": subject, "body": body}

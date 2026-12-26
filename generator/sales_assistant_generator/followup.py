@@ -68,25 +68,37 @@ def build_follow_up_email(
         original_subject = cold_email.get("subject", f"Idea rápida para la web de {company}")
         subject = original_subject if original_subject.startswith("Re:") else f"Re: {original_subject}"
         sign_off = sender_signature or f"Un saludo,\n{sender_name}"
+        opt_out_es = (
+            "---\n"
+            "Aviso de privacidad (RGPD / LSSI-CE): Si no deseas recibir más mensajes, "
+            "responde con \"BAJA\" y eliminaremos tu dirección de inmediato."
+        )
         body = (
             f"Hola equipo de {company},\n\n"
             f"Hago un breve seguimiento a mi mensaje sobre {pain_point.rstrip('.')}.\n\n"
             f"Sé que el día a día deja poco margen. Si mejorar vuestra captación online entra "
             f"en vuestros planes, os envío la auditoría de 1 página y la demo visual sin compromiso.\n\n"
-            f"{sign_off}"
+            f"{sign_off}\n\n"
+            f"{opt_out_es}"
         )
         return {"subject": subject, "body": body}
 
     original_subject = cold_email.get("subject", f"Quick idea for {company}'s website")
     subject = f"Re: {original_subject}"
     sign_off = sender_signature or f"Best,\n{sender_name}"
+    opt_out_en = (
+        "---\n"
+        "Privacy notice (GDPR / CAN-SPAM): Reply \"STOP\" or \"opt out\" anytime "
+        "and we will remove your address immediately."
+    )
 
     body = (
         f"Hi {company} team,\n\n"
         f"Quick follow-up on my note about {pain_point.rstrip('.')}.\n\n"
         f"I know inboxes get busy. If improving your online presence is a priority this quarter, "
         f"I can send over the 1-page audit I mentioned — no call required unless you want one.\n\n"
-        f"{sign_off}"
+        f"{sign_off}\n\n"
+        f"{opt_out_en}"
     )
 
     return {"subject": subject, "body": body}

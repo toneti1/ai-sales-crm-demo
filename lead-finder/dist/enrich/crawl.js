@@ -21,6 +21,7 @@ _blockList.addSubnet('240.0.0.0', 4, 'ipv4');
 _blockList.addSubnet('::', 128, 'ipv6');
 _blockList.addSubnet('::1', 128, 'ipv6');
 _blockList.addSubnet('64:ff9b::', 96, 'ipv6');
+_blockList.addSubnet('64:ff9b:1::', 48, 'ipv6');
 _blockList.addSubnet('100::', 64, 'ipv6');
 _blockList.addSubnet('2001:db8::', 32, 'ipv6');
 _blockList.addSubnet('fc00::', 7, 'ipv6');

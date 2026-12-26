@@ -28,16 +28,9 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-# 1. Leer o generar DASHBOARD_TOKEN en .env (nunca hardcodeado en el repo)
-DASHBOARD_TOKEN=""
-if [ -f "$ENV_FILE" ]; then
-  DASHBOARD_TOKEN="$(grep -E '^[[:space:]]*DASHBOARD_TOKEN=' "$ENV_FILE" | head -n 1 | sed -E 's/^[[:space:]]*DASHBOARD_TOKEN=//; s/^["'\'']//; s/["'\'']$//' | tr -d '\r')"
-fi
-if [ -z "$DASHBOARD_TOKEN" ]; then
-  DASHBOARD_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
-  printf "\nDASHBOARD_TOKEN=%s\n" "$DASHBOARD_TOKEN" >> "$ENV_FILE"
-fi
-export DASHBOARD_TOKEN
+# 1. Activar cuentas SQLite obligatorias (sin tokens en URL)
+unset DASHBOARD_TOKEN
+export DASHBOARD_REQUIRE_AUTH="1"
 export DASHBOARD_ALLOW_REMOTE="1"
 
 # 2. Parar instancias previas
@@ -121,7 +114,7 @@ echo "Server local activo: http://127.0.0.1:8000"
 
 # 7. Arrancar tunnel cloudflared en segundo plano
 if [ -z "$CF_CMD" ]; then
-  LOCAL_URL="http://127.0.0.1:8000/?token=$DASHBOARD_TOKEN"
+  LOCAL_URL="http://127.0.0.1:8000"
   open "$LOCAL_URL" 2>/dev/null || true
   notify "CRM demo" "Servidor local abierto en $LOCAL_URL (no se pudo descargar cloudflared para URL publica)."
   exit 0
@@ -147,7 +140,7 @@ for _ in $(seq 1 30); do
 done
 
 if [ -n "$URL" ]; then
-  SHARE_URL="$URL/?token=$DASHBOARD_TOKEN"
+  SHARE_URL="$URL"
   printf "%s\n" "$SHARE_URL" > "$URL_FILE"
   printf "%s" "$SHARE_URL" | pbcopy 2>/dev/null || true
   open "$SHARE_URL" 2>/dev/null || true
@@ -163,7 +156,7 @@ $SHARE_URL
 Si no abre a la primera, espera 30 segundos y recarga.
 Para apagar: doble clic en Stop-Mac.command."
 else
-  LOCAL_URL="http://127.0.0.1:8000/?token=$DASHBOARD_TOKEN"
+  LOCAL_URL="http://127.0.0.1:8000"
   open "$LOCAL_URL" 2>/dev/null || true
   echo "No se obtuvo URL publica. Revisa $TUNNEL_LOG"
   notify "CRM demo" "No se pudo crear el tunnel publico (revisa conexion o VPN). Dashboard local abierto en:
