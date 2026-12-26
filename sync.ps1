@@ -27,7 +27,7 @@ try {
     # NO se tocan: unified_leads.json, generated_landing_pages/, lead-finder/leads.json,
     # seen.json (datos locales), ni runtimes (python/, node/, chrome/, cloudflared.exe),
     # ni lead-finder/node_modules/.
-    foreach ($f in @('dashboard\server.py', 'dashboard\index.html', 'integrate.py', 'run_pipeline.py', 'launch.ps1', 'sync.ps1', 'stop.ps1', 'Start.vbs', 'Stop.vbs')) {
+    foreach ($f in @('dashboard\__init__.py', 'dashboard\server.py', 'dashboard\repository.py', 'dashboard\validation.py', 'dashboard\pipeline_service.py', 'dashboard\index.html', 'integrate.py', 'run_pipeline.py', 'launch.ps1', 'sync.ps1', 'stop.ps1', 'Start.vbs', 'Stop.vbs')) {
         $src = Join-Path $srcRoot $f
         if (Test-Path $src) { Copy-Item $src (Join-Path $dir $f) -Force }
     }

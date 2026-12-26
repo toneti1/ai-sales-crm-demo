@@ -34,6 +34,7 @@ class LeadInput:
     pain_points: List[str] = field(default_factory=list)
     website_score: Optional[int] = None
     company_size: Optional[str] = None
+    language: Optional[str] = None
     extra_context: Dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -71,11 +72,15 @@ class LeadInput:
             "website_score",
             "companySize",
             "company_size",
+            "language",
+            "lang",
         }
 
         raw_website = _first_present(data, "website", "url")
         raw_email = _first_present(data, "email", "businessEmail")
         raw_size = _first_present(data, "companySize", "company_size")
+        raw_lang = _first_present(data, "language", "lang")
+        lang = str(raw_lang).strip().lower()[:5] if raw_lang else None
 
         return cls(
             company_name=str(company_name).strip()[:200],
@@ -86,6 +91,7 @@ class LeadInput:
             pain_points=_normalize_list(_first_present(data, "painPoints", "pain_points", "issues")),
             website_score=website_score,
             company_size=str(raw_size).strip()[:80] if raw_size is not None else None,
+            language=lang,
             extra_context={
                 str(key)[:64]: value
                 for key, value in list(data.items())[:30]

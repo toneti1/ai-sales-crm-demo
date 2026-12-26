@@ -513,5 +513,147 @@ class TokenAuthTests(unittest.TestCase):
             server_mod.ALLOW_REMOTE = prev_remote
 
 
+class ArchitectureAndFeatureTests(unittest.TestCase):
+    """Tests for SQLite WAL repository, activity timeline, editable emails, iframe preview, and SSE."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _reset_test_db()
+        cls.server_port = get_free_port()
+        cls.server = HTTPServer(("127.0.0.1", cls.server_port), DashboardHandler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base_url = f"http://127.0.0.1:{cls.server_port}"
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                with urlopen(cls.base_url, timeout=1):
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+
+    def setUp(self) -> None:
+        _reset_test_db()
+        server_mod.DASHBOARD_TOKEN = ""
+        server_mod._auth_failures.clear()
+
+    def _get(self, path: str) -> tuple[int, object, dict[str, str]]:
+        with urlopen(f"{self.base_url}{path}", timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8")), dict(resp.headers)
+
+    def _post(self, path: str, payload: dict) -> tuple[int, object]:
+        req = Request(
+            f"{self.base_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_health_endpoint_reports_sqlite_wal(self):
+        status, data, _ = self._get("/api/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["storage"], "sqlite-wal")
+        self.assertIsInstance(data["totalLeads"], int)
+
+    def test_sqlite_created_and_events_recorded_on_update(self):
+        _, data, _ = self._get("/api/leads")
+        place_id = data["leads"][0]["lead"]["placeId"]
+        sqlite_file = TEST_DB.with_suffix(".sqlite3")
+        self.assertTrue(sqlite_file.exists())
+
+        status, _ = self._post(
+            f"/api/leads/{place_id}",
+            {"status": "contacted", "notes": "Llamado y enviado email"},
+        )
+        self.assertEqual(status, 200)
+
+        ev_status, ev_data, _ = self._get(f"/api/leads/{place_id}/events")
+        self.assertEqual(ev_status, 200)
+        self.assertEqual(ev_data["placeId"], place_id)
+        types = [e["eventType"] for e in ev_data["events"]]
+        self.assertIn("status_changed", types)
+        self.assertIn("notes_updated", types)
+
+    def test_cold_email_edit_persists_and_validates(self):
+        _, data, _ = self._get("/api/leads")
+        place_id = data["leads"][0]["lead"]["placeId"]
+
+        status, body = self._post(
+            f"/api/leads/{place_id}",
+            {"coldEmail": {"subject": "Nuevo asunto", "body": "Hola equipo demo"}},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["coldEmail"]["subject"], "Nuevo asunto")
+
+        _, email_data, _ = self._get(f"/api/leads/{place_id}/email")
+        self.assertEqual(email_data["subject"], "Nuevo asunto")
+        self.assertEqual(email_data["body"], "Hola equipo demo")
+
+        bad_status, _ = self._post(
+            f"/api/leads/{place_id}",
+            {"coldEmail": {"subject": "", "body": "x"}},
+        )
+        self.assertEqual(bad_status, 400)
+
+    def test_pages_allow_sameorigin_iframe_while_api_stays_deny(self):
+        _, _, api_headers = self._get("/api/leads")
+        self.assertEqual(api_headers.get("X-Frame-Options"), "DENY")
+
+        pages_dir = server_mod.GENERATED_PAGES_DIR
+        pages_dir.mkdir(parents=True, exist_ok=True)
+        temp_page = pages_dir / "_tdd_iframe_check.html"
+        temp_page.write_text("<!doctype html><html><body>ok</body></html>", encoding="utf-8")
+        try:
+            with urlopen(f"{self.base_url}/pages/_tdd_iframe_check.html", timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("X-Frame-Options"), "SAMEORIGIN")
+                self.assertIn("frame-ancestors 'self'", resp.headers.get("Content-Security-Policy", ""))
+        finally:
+            temp_page.unlink(missing_ok=True)
+
+    def test_pipeline_demo_and_sse_stream(self):
+        prev_delay = server_mod._pipeline_service.demo_step_delay
+        prev_pages_dir = server_mod.GENERATED_PAGES_DIR
+        server_mod._pipeline_service.demo_step_delay = 0.02
+        server_mod.GENERATED_PAGES_DIR = Path(_tmp_dir.name) / "demo_pages"
+        try:
+            status, body = self._post(
+                "/api/pipeline/demo",
+                {"city": "Málaga", "sector": "dentistas"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(body["status"], "started")
+
+            with urlopen(f"{self.base_url}/api/pipeline/stream", timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+                raw = resp.read().decode("utf-8")
+
+            events = [
+                json.loads(line[6:])
+                for line in raw.splitlines()
+                if line.startswith("data: ")
+            ]
+            self.assertGreaterEqual(len(events), 1)
+            self.assertEqual(events[-1]["stage"], "done")
+            self.assertFalse(events[-1]["running"])
+            self.assertTrue(events[-1]["result"]["ok"])
+        finally:
+            server_mod._pipeline_service.demo_step_delay = prev_delay
+            server_mod.GENERATED_PAGES_DIR = prev_pages_dir
+
+
 if __name__ == "__main__":
     unittest.main()

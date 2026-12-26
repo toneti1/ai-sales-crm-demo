@@ -1,9 +1,8 @@
+import { lookup } from 'node:dns/promises';
+import { BlockList, isIP } from 'node:net';
 import { analyzeSeo } from '../lib/seo.js';
 import { extractEmails } from '../lib/email.js';
 import { withTimeout } from '../lib/timeout.js';
-import { lookup } from 'node:dns/promises';
-import { BlockList, isIP } from 'node:net';
-
 const _blockList = new BlockList();
 _blockList.addSubnet('0.0.0.0', 8, 'ipv4');
 _blockList.addSubnet('10.0.0.0', 8, 'ipv4');
@@ -21,42 +20,74 @@ _blockList.addSubnet('224.0.0.0', 4, 'ipv4');
 _blockList.addSubnet('240.0.0.0', 4, 'ipv4');
 _blockList.addSubnet('::', 128, 'ipv6');
 _blockList.addSubnet('::1', 128, 'ipv6');
-_blockList.addSubnet('::ffff:0:0', 96, 'ipv6');
 _blockList.addSubnet('64:ff9b::', 96, 'ipv6');
 _blockList.addSubnet('100::', 64, 'ipv6');
 _blockList.addSubnet('2001:db8::', 32, 'ipv6');
 _blockList.addSubnet('fc00::', 7, 'ipv6');
 _blockList.addSubnet('fe80::', 10, 'ipv6');
 _blockList.addSubnet('ff00::', 8, 'ipv6');
-
-function isBlockedIp(rawAddr) {
+export function isBlockedIp(rawAddr) {
     const clean = (rawAddr || '').replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
+    const mappedV4 = clean.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mappedV4)
+        return _blockList.check(mappedV4[1], 'ipv4');
+    if (clean.startsWith('::ffff:'))
+        return true;
     const ver = isIP(clean);
-    if (ver === 4) return _blockList.check(clean, 'ipv4');
-    if (ver === 6) return _blockList.check(clean, 'ipv6');
+    if (ver === 4)
+        return _blockList.check(clean, 'ipv4');
+    if (ver === 6)
+        return _blockList.check(clean, 'ipv6');
     return true;
 }
-
-async function isSafePublicUrl(targetUrl) {
+export async function isSafePublicUrl(targetUrl) {
     try {
         const u = new URL(targetUrl);
-        if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+        if (u.protocol !== 'http:' && u.protocol !== 'https:')
+            return false;
         const hostname = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-        if (!hostname || hostname === 'localhost' || hostname.endsWith('.local') || hostname.endsWith('.internal')) return false;
+        if (!hostname || hostname === 'localhost' || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
+            return false;
+        }
         if (isIP(hostname) !== 0) {
             return !isBlockedIp(hostname);
         }
         const addresses = await lookup(hostname, { all: true }).catch(() => []);
-        if (!addresses || addresses.length === 0) return false;
+        if (!addresses || addresses.length === 0)
+            return false;
         for (const entry of addresses) {
-            if (isBlockedIp(entry.address)) return false;
+            if (isBlockedIp(entry.address))
+                return false;
         }
         return true;
-    } catch {
+    }
+    catch {
         return false;
     }
 }
-
+async function safeFetch(initialUrl, init, maxRedirects = 5) {
+    let currentUrl = initialUrl;
+    let hops = 0;
+    while (hops <= maxRedirects) {
+        if (!(await isSafePublicUrl(currentUrl))) {
+            throw new Error(`SSRF blocked: ${currentUrl}`);
+        }
+        const res = await fetch(currentUrl, {
+            ...init,
+            redirect: 'manual',
+        });
+        if (res.status >= 300 && res.status < 400) {
+            const loc = res.headers.get('location');
+            if (!loc)
+                return { res, finalUrl: currentUrl };
+            currentUrl = new URL(loc, currentUrl).toString();
+            hops++;
+            continue;
+        }
+        return { res, finalUrl: currentUrl };
+    }
+    throw new Error('Too many redirects');
+}
 const PARKED_REGEX = /domain.{0,30}(for sale|se vende)|sedoparking|parkingcrew|hugedomains|buy this domain|este dominio.{0,20}venta|dan\.com|afternic|location\.href.*lander|\/lander["']/i;
 const SOCIAL_HOSTS = /^(www\.)?(facebook\.com|instagram\.com|linktr\.ee|wa\.me|api\.whatsapp\.com)/i;
 function emptyFacts(siteDown) {
@@ -88,30 +119,6 @@ function emptyFacts(siteDown) {
         languages: [],
     };
 }
-async function safeFetch(initialUrl, init, maxRedirects = 5) {
-    let currentUrl = initialUrl;
-    let hops = 0;
-    while (hops <= maxRedirects) {
-        if (!await isSafePublicUrl(currentUrl)) {
-            throw new Error(`SSRF blocked: ${currentUrl}`);
-        }
-        const res = await fetch(currentUrl, {
-            ...init,
-            redirect: 'manual',
-        });
-        if (res.status >= 300 && res.status < 400) {
-            const loc = res.headers.get('location');
-            if (!loc) {
-                return { res, finalUrl: currentUrl };
-            }
-            currentUrl = new URL(loc, currentUrl).toString();
-            hops++;
-            continue;
-        }
-        return { res, finalUrl: currentUrl };
-    }
-    throw new Error('Too many redirects');
-}
 async function headExists(url, timeoutMs) {
     try {
         const { res } = await safeFetch(url, {
@@ -140,10 +147,10 @@ async function fetchHtml(url, timeoutMs) {
         if (!res.ok)
             return { url: finalUrl, html: '' };
         const contentLength = Number(res.headers.get('content-length'));
-        if (contentLength > 5000000)
+        if (contentLength > 5_000_000)
             return { url: finalUrl, html: '' };
         const text = await res.text();
-        return { url: finalUrl, html: text.slice(0, 2000000) };
+        return { url: finalUrl, html: text.slice(0, 2_000_000) };
     }
     catch {
         return { url, html: '' };
@@ -192,26 +199,35 @@ async function sitemapExistsViaPage(page, url, timeoutMs) {
 }
 export async function crawlSite(browser, rawUrl, config) {
     const url = rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`;
-    if (!await isSafePublicUrl(url)) {
+    if (!(await isSafePublicUrl(url))) {
         return { status: 'down', finalUrl: null, facts: emptyFacts(true), seoFails: [], emails: [], text: '' };
     }
     const page = await browser.newPage();
     await page.setRequestInterception(true);
-    page.on('request', async (req) => {
-        try {
-            const reqUrl = req.url();
-            if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:')) {
-                req.continue();
-                return;
+    page.on('request', (req) => {
+        void (async () => {
+            try {
+                const reqUrl = req.url();
+                if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:')) {
+                    await req.continue();
+                    return;
+                }
+                if (await isSafePublicUrl(reqUrl)) {
+                    await req.continue();
+                }
+                else {
+                    await req.abort();
+                }
             }
-            if (await isSafePublicUrl(reqUrl)) {
-                req.continue();
-            } else {
-                req.abort();
+            catch {
+                try {
+                    await req.abort();
+                }
+                catch {
+                    // request already handled
+                }
             }
-        } catch {
-            req.abort();
-        }
+        })();
     });
     let jsErrors = 0;
     try {
@@ -247,7 +263,7 @@ export async function crawlSite(browser, rawUrl, config) {
             : page.url() && page.url() !== 'about:blank'
                 ? page.url()
                 : url;
-        if (!await isSafePublicUrl(finalUrl)) {
+        if (!(await isSafePublicUrl(finalUrl))) {
             return { status: 'down', finalUrl: null, facts: emptyFacts(true), seoFails: [], emails: [], text: '' };
         }
         const loadTimeMs = Date.now() - started;

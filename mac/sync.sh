@@ -37,7 +37,11 @@ fi
 # NO se tocan: unified_leads.json, generated_landing_pages/, lead-finder/leads.json,
 # seen.json, .env, node_modules/, ni mac/cloudflared.
 for f in \
+  "dashboard/__init__.py" \
   "dashboard/server.py" \
+  "dashboard/repository.py" \
+  "dashboard/validation.py" \
+  "dashboard/pipeline_service.py" \
   "dashboard/index.html" \
   "integrate.py" \
   "run_pipeline.py" \

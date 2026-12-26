@@ -55,7 +55,7 @@ sync_from_github() {
   if curl -fsSL --max-time 45 "$SYNC_URL" -o "$tmp_zip" && unzip -q "$tmp_zip" -d "$tmp_dir/extracted"; then
     src_root="$(find "$tmp_dir/extracted" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
     if [ -n "$src_root" ] && [ -d "$src_root" ]; then
-      for f in "dashboard/server.py" "dashboard/index.html" "integrate.py" "run_pipeline.py" "mac/sync.sh"; do
+      for f in "dashboard/__init__.py" "dashboard/server.py" "dashboard/repository.py" "dashboard/validation.py" "dashboard/pipeline_service.py" "dashboard/index.html" "integrate.py" "run_pipeline.py" "mac/sync.sh"; do
         if [ -f "$src_root/$f" ]; then
           mkdir -p "$APP_DIR/$(dirname "$f")"
           cp -f "$src_root/$f" "$APP_DIR/$f"

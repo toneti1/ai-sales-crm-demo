@@ -6,6 +6,7 @@ and accumulates results in unified_leads.json (no overwriting).
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import os
 import re
@@ -14,6 +15,9 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
+from urllib.parse import unquote
+
+_STRICT_EMAIL_RE = re.compile(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,24}")
 
 # Ensure sales_assistant_generator is in path
 ROOT_DIR = Path(__file__).resolve().parent
@@ -32,13 +36,17 @@ def _clean_name(name: str | None) -> str:
 
 
 def _clean_email(email: str | None) -> str | None:
-    """Normalize public emails extracted from websites."""
+    """Normalize public emails extracted from websites (strips HTML entities/query)."""
     if not email:
         return None
-    cleaned = str(email).strip().rstrip("\\/")
-    if "@" not in cleaned:
-        return None
-    return cleaned
+    raw = str(email)
+    raw = re.sub(r"(?i)&nbsp;?|&#160;?|&#xa0;?", " ", raw)
+    raw = html_lib.unescape(raw)
+    raw = unquote(raw).strip()
+    raw = re.sub(r"(?i)^mailto:\s*", "", raw)
+    raw = re.split(r"[?&#]", raw, maxsplit=1)[0].strip().rstrip("\\/\"';:>")
+    match = _STRICT_EMAIL_RE.fullmatch(raw.lower())
+    return match.group(0) if match else None
 
 
 def _map_size(size: str | None) -> str | None:
@@ -62,7 +70,59 @@ def map_sector_to_industry(sector: str, category: str | None) -> str:
         return "electrician"
     if any(k in combined for k in ["tejad", "cubiert", "roof"]):
         return "roofing"
+    if any(k in combined for k in ["hotel", "hostel", "restauran", "cafeter"]):
+        return "hospitality"
     return "local service"
+
+
+def calculate_score_breakdown(
+    facts: Dict[str, Any] | None, seo_fails: List[str] | None = None
+) -> Dict[str, int]:
+    """Return 0-100 pillar scores for HTTPS, performance, conversion, mobile, SEO."""
+    fails = seo_fails or []
+    if not facts:
+        return {
+            "https": 50,
+            "performance": 50,
+            "conversion": 50,
+            "mobile": 50,
+            "seo": max(10, 100 - min(len(fails) * 15, 90)),
+        }
+    if facts.get("siteDown"):
+        return {
+            "https": 0,
+            "performance": 0,
+            "conversion": 0,
+            "mobile": 0,
+            "seo": 0,
+        }
+    load_time = facts.get("loadTimeMs", 0) or 0
+    if load_time <= 1500:
+        performance = 95
+    elif load_time <= 3000:
+        performance = 80
+    elif load_time <= 5000:
+        performance = 55
+    else:
+        performance = 30
+    conversion = 20
+    if facts.get("hasContactForm"):
+        conversion += 35
+    if facts.get("bookingEngine"):
+        conversion += 35
+    if facts.get("clickablePhone") or facts.get("whatsapp"):
+        conversion += 10
+    mobile = 40 if facts.get("mobileOverflow") else 100
+    if facts.get("hasViewport") is False:
+        mobile = min(mobile, 35)
+    seo = max(15, 100 - min(len(fails) * 15, 85))
+    return {
+        "https": 100 if facts.get("https") else 20,
+        "performance": max(0, min(100, performance)),
+        "conversion": max(0, min(100, conversion)),
+        "mobile": max(0, min(100, mobile)),
+        "seo": max(0, min(100, seo)),
+    }
 
 
 def calculate_website_score(facts: Dict[str, Any] | None, seo_fails: List[str]) -> int:
@@ -137,6 +197,7 @@ def transform_lead(raw_lead: Dict[str, Any]) -> Dict[str, Any]:
 
     pain_points = extract_pain_points(raw_lead)
     website_score = calculate_website_score(facts, seo_fails)
+    score_breakdown = calculate_score_breakdown(facts, seo_fails)
 
     return {
         "companyName": name,
@@ -146,6 +207,7 @@ def transform_lead(raw_lead: Dict[str, Any]) -> Dict[str, Any]:
         "email": email,
         "painPoints": pain_points,
         "websiteScore": website_score,
+        "scoreBreakdown": score_breakdown,
         "companySize": _map_size(raw_lead.get("size")),
         "priority": raw_lead.get("priority", "medium"),
         "placeId": raw_lead.get("placeId"),
@@ -165,31 +227,26 @@ def process_leads_file(
 
     # Load existing cumulative leads from unified_leads.json if it exists.
     existing_leads: List[Dict[str, Any]] = []
-    existing_ids: set[str] = set()
 
     if output_path.exists():
         try:
             existing_payload = json.loads(output_path.read_text(encoding="utf-8"))
             existing_leads = existing_payload.get("leads", [])
-            for item in existing_leads:
-                pid = item.get("lead", {}).get("placeId")
-                name = item.get("lead", {}).get("companyName")
-                if pid:
-                    existing_ids.add(pid)
-                if name:
-                    existing_ids.add(name.lower())
         except Exception:
             existing_leads = []
 
-    # Build a lookup of existing leads so we can preserve CRM fields on re-runs.
-    existing_by_id: Dict[str, Dict[str, Any]] = {}
+    # Separate indexes: placeId first; (companyName, location) fallback only when placeId is absent.
+    existing_by_place_id: Dict[str, Dict[str, Any]] = {}
+    existing_by_name_city: Dict[tuple[str, str], Dict[str, Any]] = {}
     for item in existing_leads:
-        pid = item.get("lead", {}).get("placeId")
-        name = item.get("lead", {}).get("companyName")
+        lead_info = item.get("lead", {})
+        pid = lead_info.get("placeId")
+        name = (lead_info.get("companyName") or "").strip().lower()
+        city = (lead_info.get("location") or "").strip().lower()
         if pid:
-            existing_by_id[pid] = item
+            existing_by_place_id[pid] = item
         if name:
-            existing_by_id[name.lower()] = item
+            existing_by_name_city[(name, city)] = item
 
     processed_leads = list(existing_leads)
     new_added = 0
@@ -218,11 +275,13 @@ def process_leads_file(
     for raw_lead in incoming_leads:
         place_id = raw_lead.get("placeId")
         clean_name = _clean_name(raw_lead.get("name")).lower()
+        clean_city = (raw_lead.get("city") or "").strip().lower()
 
-        # Deduplicate by placeId or company name; preserve existing CRM values.
-        existing = existing_by_id.get(place_id) if place_id else None
-        if not existing and clean_name:
-            existing = existing_by_id.get(clean_name)
+        # Deduplicate strictly by placeId when present; fallback to (name, city) only when placeId is missing.
+        if place_id:
+            existing = existing_by_place_id.get(place_id)
+        else:
+            existing = existing_by_name_city.get((clean_name, clean_city)) if clean_name else None
 
         if existing:
             # Backfill any missing CRM fields without overwriting existing ones.
@@ -238,6 +297,7 @@ def process_leads_file(
         package["lead"]["priority"] = mapped_input["priority"]
         package["lead"]["placeId"] = mapped_input["placeId"]
         package["lead"]["segment"] = mapped_input["segment"]
+        package["lead"]["scoreBreakdown"] = mapped_input["scoreBreakdown"]
         package["lead"].update(default_crm)
 
         if save_html_dir:
@@ -250,11 +310,9 @@ def process_leads_file(
 
         processed_leads.append(package)
         if place_id:
-            existing_ids.add(place_id)
-            existing_by_id[place_id] = package
+            existing_by_place_id[place_id] = package
         if clean_name:
-            existing_ids.add(clean_name)
-            existing_by_id[clean_name] = package
+            existing_by_name_city[(clean_name, clean_city)] = package
         new_added += 1
 
     result_payload = {

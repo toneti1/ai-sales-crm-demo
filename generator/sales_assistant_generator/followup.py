@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
-from .generator import build_cold_email
+from .generator import build_cold_email, detect_language
 from .models import LeadInput
 
 
@@ -60,11 +60,24 @@ def build_follow_up_email(
     sender_name: str,
     sender_signature: str | None = None,
 ) -> Dict[str, str]:
-    """Generate a personalized follow-up email draft."""
+    """Generate a personalized bilingual (ES/EN) follow-up email draft."""
+    lang = detect_language(lead)
     company = lead.company_name
     pain_point = _first_pain_point(audit)
-    original_subject = cold_email.get("subject", f"Quick idea for {company}'s website")
+    if lang == "es":
+        original_subject = cold_email.get("subject", f"Idea rápida para la web de {company}")
+        subject = original_subject if original_subject.startswith("Re:") else f"Re: {original_subject}"
+        sign_off = sender_signature or f"Un saludo,\n{sender_name}"
+        body = (
+            f"Hola equipo de {company},\n\n"
+            f"Hago un breve seguimiento a mi mensaje sobre {pain_point.rstrip('.')}.\n\n"
+            f"Sé que el día a día deja poco margen. Si mejorar vuestra captación online entra "
+            f"en vuestros planes, os envío la auditoría de 1 página y la demo visual sin compromiso.\n\n"
+            f"{sign_off}"
+        )
+        return {"subject": subject, "body": body}
 
+    original_subject = cold_email.get("subject", f"Quick idea for {company}'s website")
     subject = f"Re: {original_subject}"
     sign_off = sender_signature or f"Best,\n{sender_name}"
 
